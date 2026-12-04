@@ -1,0 +1,42 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>小气怪盗团 事件簿 ｜ THE PETTY PHANTOMS</title>
+<link rel="stylesheet" href="css/style.css">
+</head>
+<body>
+<div id="viewport">
+  <div id="stage">
+    <div id="scene" class="bg-black"></div>
+
+    <div id="hud" hidden>
+      <div class="hud-case"><b class="hud-no">CASE 01</b><span class="hud-title">情侣衫事件</span></div>
+      <div class="hud-ctrl">
+        <button type="button" data-act="prev" title="上一格（←）">◀</button>
+        <button type="button" data-act="toggle" title="暂停 / 继续（P）">Ⅱ</button>
+        <button type="button" data-act="next" title="下一格（空格 / →）">▶</button>
+        <button type="button" data-act="mute" title="静音（M）">♪</button>
+        <button type="button" data-act="menu" title="返回菜单（Esc）">MENU</button>
+      </div>
+      <div class="hud-prog">
+        <div class="hud-bar"><i></i></div>
+        <span class="hud-idx">1 / 1</span>
+      </div>
+    </div>
+
+    <div id="trans"><i class="tb tb1"></i><i class="tb tb2"></i><i class="tb tb3"></i></div>
+    <div id="flash"></div>
+  </div>
+</div>
+
+<script src="js/audio.js"></script>
+<script src="js/engine.js"></script>
+<script src="js/ui.js"></script>
+<script src="js/case1.js"></script>
+<script src="js/case2.js"></script>
+<script src="js/case7.js"></script>
+<script src="js/main.js"></script>
+</body>
+</html>

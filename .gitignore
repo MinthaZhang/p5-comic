@@ -1,0 +1,14 @@
+# 构建 / 调试产物（Edge 用户目录、DOM dump、截图等）
+build/
+
+# 原图素材（运行时只用 assets/img 里处理过的版本）
+assets/raw/
+
+# Python 缓存
+__pycache__/
+*.pyc
+
+# 系统杂项
+.DS_Store
+Thumbs.db
+desktop.ini

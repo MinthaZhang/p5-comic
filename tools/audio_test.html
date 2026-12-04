@@ -1,0 +1,414 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>{"status":"running"}</title>
+<style>
+  body { background:#101010; color:#e8e8e8; font:13px/1.5 Consolas,Menlo,monospace; margin:16px; }
+  pre { white-space:pre-wrap; }
+</style>
+</head>
+<body>
+<h3>P5Audio self-test</h3>
+<pre id="out">running...</pre>
+
+<script>
+/* Probe installed BEFORE audio.js, so we can prove the engine adds exactly one global and never logs. */
+window.__probe = { before: Object.getOwnPropertyNames(window), errs: [] };
+(function (pr) {
+  window.addEventListener('error', function (e) {
+    pr.errs.push('error: ' + e.message + ' @' + String(e.filename || '').split('/').pop() + ':' + e.lineno);
+  });
+  window.addEventListener('unhandledrejection', function (e) {
+    pr.errs.push('unhandledrejection: ' + ((e.reason && e.reason.message) || e.reason));
+  });
+  var ce = console.error;
+  console.error = function () {
+    pr.errs.push('console.error: ' + Array.prototype.join.call(arguments, ' '));
+    ce.apply(console, arguments);
+  };
+})(window.__probe);
+</script>
+
+<script src="../js/audio.js"></script>
+
+<script>
+/*
+ * Verification harness for js/audio.js.
+ *   - every public method is called before unlock() (must be a silent no-op, never throw)
+ *   - P5Audio.renderOffline(track, 20) for the five tracks, P5Audio.renderSfxOffline(name) for all 23 sounds
+ *   - a short live smoke test (unlock -> playTrack -> sfx -> duck -> crossfade -> stopTrack); needs a running
+ *     AudioContext, so in a headless browser without the autoplay flag it reports SKIPPED
+ *   - the same live scheduler on a mocked clock (second engine copy + OfflineAudioContext as the context):
+ *     crossfade, duck depth, "nothing scheduled while suspended", deferred start, re-sync without a burst
+ *   - JSON result -> document.title, readable report + PASS/FAIL -> <pre id="out">
+ *   - append "?stems" to the URL for a per-instrument peak/RMS table, "?stems=menu.case1" for named tracks
+ *
+ * Headless run (reads document.title / <pre id="out"> from the dumped DOM):
+ *   msedge --headless=new --disable-gpu --autoplay-policy=no-user-gesture-required --virtual-time-budget=20000 --dump-dom "file:///.../tools/audio_test.html"
+ */
+(function () {
+  'use strict';
+
+  var out = document.getElementById('out');
+  var P = window.P5Audio, probe = window.__probe;
+  var TRACKS = ['menu', 'case1', 'case2', 'case7', 'finale'];
+  var SFX = ['whoosh', 'whooshBig', 'hit', 'slam', 'pop', 'tick', 'type', 'ring', 'hangup', 'water', 'bite',
+             'splash', 'step', 'stamp', 'shock', 'sparkle', 'evil', 'ding', 'select', 'confirm', 'back', 'page', 'clock'];
+  var STEMS = ['drums', 'bass', 'keys', 'brass', 'vibe', 'lead', 'pad'];
+  /* "?stems" (or "#stems") adds the per-instrument table; "?stems=menu.case1" limits it to the named tracks. */
+  var flagStr = String(location.search || '') + String(location.hash || '');
+  var wantStems = /stems/.test(flagStr);
+  var stemMatch = /stems=([A-Za-z0-9._]+)/.exec(flagStr);
+  var stemTracks = stemMatch ? stemMatch[1].split('.') : TRACKS;
+  var lines = [], ok = true;
+  var res = { status: 'running', pass: false, globals: [], pre: {}, tracks: {}, sfx: {}, stems: {}, live: {}, mock: {}, errors: [] };
+
+  function log(s) { lines.push(s); out.textContent = lines.join('\n'); }
+  function num(x) { return typeof x === 'number' ? x.toFixed(4) : String(x); }
+  function mark(good, s) { if (!good) ok = false; log((good ? 'PASS ' : 'FAIL ') + s); }
+  function msg(e) { return String(e && e.message ? e.message : e); }
+
+  function publish(final) {
+    res.errors = probe.errs.slice();
+    if (final) { res.pass = ok && res.errors.length === 0; res.status = 'done'; }
+    var json = JSON.stringify(res);
+    document.title = json;
+    if (final) {
+      out.textContent = lines.join('\n') + '\n' + (res.pass ? 'PASS' : 'FAIL') + ' overall (errors: ' + res.errors.length + ')' +
+        '\n---JSON---\n' + json + '\n---END---';
+    }
+  }
+
+  /*
+   * OfflineAudioContext rendering is real work on another thread and cannot be fast-forwarded, while
+   * "--virtual-time-budget" advances the page clock the moment the main thread is idle.  So while a render
+   * is pending we keep the main thread busy by yielding through immediate MessageChannel tasks (never
+   * timers, never a clock: Date.now()/performance.now() are virtual too).  No fixed amount of work is
+   * required - the point is simply that the task queue is never empty.
+   */
+  function spinUntil(cond, maxChunks) {
+    return new Promise(function (resolve) {
+      var ch = new MessageChannel(), n = 0;
+      ch.port1.onmessage = function () {
+        if (cond() || ++n >= maxChunks) { ch.port1.close(); resolve(!!cond()); return; }
+        var acc = 0;
+        /* Each task turn costs about a millisecond of virtual time, so make every turn carry a few ms of work. */
+        for (var i = 0; i < 2000000; i++) acc = (acc + i) & 1023;
+        ch.port2.postMessage(acc);
+      };
+      ch.port2.postMessage(0);
+    });
+  }
+
+  function hold(promise, maxChunks) {
+    var settled = false, value, error, failed = false;
+    promise.then(function (v) { value = v; settled = true; }, function (e) { error = e; failed = true; settled = true; });
+    return spinUntil(function () { return settled; }, maxChunks || 4000000).then(function () {
+      return failed ? Promise.reject(error) : value;
+    });
+  }
+
+  async function main() {
+    var i, k, t, s, good;
+
+    /* ---- 0. exactly one global ---- */
+    var added = Object.getOwnPropertyNames(window).filter(function (k) {
+      return probe.before.indexOf(k) < 0 && k !== '__probe';
+    });
+    res.globals = added;
+    mark(added.length === 1 && added[0] === 'P5Audio' && !!P, 'globals added by audio.js: ' + JSON.stringify(added));
+    if (!P) return;
+
+    /* ---- 1. every public method before unlock(): silent no-op, never throws ---- */
+    try {
+      P.playTrack('menu'); P.playTrack('bogus', { fade: 1 }); P.playTrack('case1', null); P.playTrack();
+      P.stopTrack(); P.stopTrack({ fade: 0 }); P.stopTrack(null);
+      P.sfx('hit'); P.sfx('bogus'); P.sfx(); P.sfx('tick', { gain: 0.5, when: 0.1, pan: -1 }); P.sfx('pop', { gain: 'x' });
+      P.duck(0.5, 0.6); P.duck(); P.duck('a', 'b');
+      P.setMusicVolume(0.5); P.setMusicVolume('x'); P.setSfxVolume(0.5); P.setSfxVolume(NaN);
+      P.setMuted(true); var muted = P.isMuted(); P.setMuted(false); var unmuted = P.isMuted();
+      var cur = P.currentTrack(), dbg = P.debug();
+      P.setMusicVolume(1); P.setSfxVolume(1);
+      var bogusTrack = await hold(P.renderOffline('bogus', 1));
+      var bogusSfx = await hold(P.renderSfxOffline('bogus'));
+      res.pre = {
+        currentTrack: cur, isMutedAfterTrue: muted, isMutedAfterFalse: unmuted, hasContext: dbg.hasContext,
+        state: dbg.state, bogusTrack: bogusTrack.error, bogusSfx: bogusSfx.error
+      };
+      mark(cur === null && muted === true && unmuted === false && dbg.hasContext === false &&
+           !!bogusTrack.error && !!bogusSfx.error,
+           'pre-unlock calls are silent no-ops ' + JSON.stringify(res.pre));
+    } catch (e) {
+      mark(false, 'pre-unlock calls threw: ' + msg(e));
+    }
+    publish(false);
+
+    /* ---- 2. offline renders (same scheduling code as the live engine) ---- */
+    for (i = 0; i < TRACKS.length; i++) {
+      try {
+        t = await hold(P.renderOffline(TRACKS[i], 20));
+        res.tracks[TRACKS[i]] = {
+          peak: t.peak, rms: t.rms, nan: t.nan, bars: t.bars, bpm: t.bpm, barSeconds: t.barSeconds,
+          loopBars: t.loopBars, swing: t.swing, key: t.key, error: t.error || ''
+        };
+        good = !t.error && !t.nan && t.peak < 0.9 && t.peak > 0.2 && t.rms >= 0.08 && t.rms <= 0.2;
+        mark(good, 'track ' + TRACKS[i] + ' peak=' + num(t.peak) + ' rms=' + num(t.rms) + ' nan=' + t.nan +
+          ' bars=' + t.bars + ' | ' + t.bpm + ' BPM swing ' + t.swing + ' ' + t.key +
+          ' bar=' + t.barSeconds + 's loop=' + t.loopBars + ' bars');
+      } catch (e) { mark(false, 'track ' + TRACKS[i] + ' render threw: ' + msg(e)); }
+      publish(false);
+    }
+    for (i = 0; i < SFX.length; i++) {
+      try {
+        s = await hold(P.renderSfxOffline(SFX[i]));
+        res.sfx[SFX[i]] = { peak: s.peak, rms: s.rms, duration: s.duration, nan: s.nan, error: s.error || '' };
+        good = !s.error && !s.nan && s.peak >= 0.3 && s.peak <= 0.8 && s.duration > 0;
+        mark(good, 'sfx ' + SFX[i] + ' peak=' + num(s.peak) + ' rms=' + num(s.rms) +
+          ' duration=' + num(s.duration) + 's nan=' + s.nan);
+      } catch (e) { mark(false, 'sfx ' + SFX[i] + ' render threw: ' + msg(e)); }
+      publish(false);
+    }
+
+    /* ---- 3. optional per-instrument table (#stems) ---- */
+    if (wantStems) {
+      for (i = 0; i < stemTracks.length; i++) {
+        if (TRACKS.indexOf(stemTracks[i]) < 0) continue;
+        res.stems[stemTracks[i]] = {};
+        for (k = 0; k < STEMS.length; k++) {
+          try {
+            s = await hold(P.renderOffline(stemTracks[i], 20, { solo: STEMS[k] }));
+            res.stems[stemTracks[i]][STEMS[k]] = { peak: s.peak, rms: s.rms };
+            log('stem ' + stemTracks[i] + '/' + STEMS[k] + ' peak=' + num(s.peak) + ' rms=' + num(s.rms));
+          } catch (e) { log('stem ' + stemTracks[i] + '/' + STEMS[k] + ' threw: ' + msg(e)); }
+        }
+        publish(false);
+      }
+    }
+
+    /* ---- 4. unlock + live smoke test ---- */
+    try {
+      var un = P.unlock();
+      log('unlock() = ' + un);
+      if (!un) {
+        mark(false, 'unlock() returned false');
+      } else {
+        /* Bounded wait: a blocked autoplay policy must not eat the whole virtual-time budget. */
+        await spinUntil(function () { return P.debug().state === 'running'; }, 3000);
+        var d0 = P.debug();
+        if (d0.state !== 'running') {
+          res.live = { unlock: true, state: d0.state, skipped: 'context not running (needs a user gesture?)' };
+          log('live smoke SKIPPED: context state = ' + d0.state);
+        } else {
+          P.playTrack('menu');
+          await spinUntil(function () { return P.debug().steps > 0; }, 20000);
+          var c1 = P.currentTrack(), firstSteps = P.debug().steps, starts1 = P.debug().starts;
+          P.playTrack('menu');                                   // already playing: must be a no-op
+          P.sfx('tick'); P.sfx('whoosh', { gain: 0.8, when: 0.05, pan: -0.6 }); P.sfx('bogus');
+          P.duck(0.2, 0.6);
+          P.playTrack('case1', { fade: 0.15 });                   // crossfade menu -> case1
+          var c2 = P.currentTrack();
+          P.stopTrack({ fade: 0.1 });
+          var c3 = P.currentTrack(), d1 = P.debug();
+          res.live = {
+            unlock: true, state: d1.state, afterPlay: c1, afterCrossfade: c2, afterStop: c3,
+            starts: d1.starts, steps: d1.steps, firstSteps: firstSteps, resyncs: d1.resyncs,
+            errors: d1.errors, lastError: d1.lastError
+          };
+          mark(c1 === 'menu' && c2 === 'case1' && c3 === null && firstSteps > 0 && starts1 === 1 &&
+               d1.starts === 2 && d1.errors === 0, 'live smoke ' + JSON.stringify(res.live));
+        }
+      }
+    } catch (e) { mark(false, 'live smoke threw: ' + msg(e)); }
+
+    /* ---- 5. live scheduler on a mocked clock (needs no user gesture, so it also runs headless) ---- */
+    try {
+      await mockLive();
+    } catch (e) { mark(false, 'mocked live test threw: ' + msg(e)); }
+    publish(false);
+  }
+
+  /* A pristine second copy of the engine, so an isolated context can be driven without touching the first one. */
+  function loadEngine() {
+    return new Promise(function (resolve, reject) {
+      var s = document.createElement('script');
+      s.onload = function () { resolve(window.P5Audio); };
+      s.onerror = function () { reject(new Error('cannot load ../js/audio.js a second time')); };
+      s.src = '../js/audio.js';
+      document.head.appendChild(s);
+    });
+  }
+
+  /*
+   * A stand-in AudioContext for the LIVE engine: every node factory is the real OfflineAudioContext, only
+   * currentTime / state / resume() / suspend() come from a clock the test drives, so the lookahead scheduler
+   * can be stepped deterministically and the result rendered afterwards.
+   */
+  function makeMock(seconds) {
+    var sr = 44100, octx = new OfflineAudioContext(2, sr * seconds, sr);
+    var clock = { t: 0, state: 'suspended', suspends: 0, resumes: 0 };
+    var own = {
+      resume: function () { clock.state = 'running'; clock.resumes++; return Promise.resolve(); },
+      suspend: function () { clock.state = 'suspended'; clock.suspends++; return Promise.resolve(); },
+      close: function () { return Promise.resolve(); }
+    };
+    function MockAC() {
+      return new Proxy(own, {
+        get: function (t, k) {
+          if (k === 'currentTime') return clock.t;
+          if (k === 'state') return clock.state;
+          if (k in t) return t[k];
+          var v = octx[k];
+          return typeof v === 'function' ? v.bind(octx) : v;
+        },
+        set: function (t, k, v) { if (k in t) t[k] = v; else octx[k] = v; return true; }
+      });
+    }
+    return { octx: octx, clock: clock, MockAC: MockAC, tick: null };
+  }
+
+  function unlockMock(Px, m) {
+    var realAC = window.AudioContext, realSI = window.setInterval;
+    window.AudioContext = m.MockAC;
+    window.setInterval = function (fn) { m.tick = fn; return realSI.call(window, fn, 25); };
+    try { return Px.unlock(); } finally { window.AudioContext = realAC; window.setInterval = realSI; }
+  }
+
+  /* advance the context clock in 25 ms steps, running the engine's own tick after each step */
+  function drive(m, secs) {
+    var n = Math.round(secs / 0.025), i;
+    for (i = 0; i < n; i++) { m.clock.t += 0.025; m.tick(); }
+  }
+
+  function winRms(buf, a, b) {
+    var sr = buf.sampleRate, c, d, i, sum = 0, n = 0, nan = false;
+    for (c = 0; c < buf.numberOfChannels; c++) {
+      d = buf.getChannelData(c);
+      for (i = Math.floor(a * sr); i < Math.min(d.length, Math.floor(b * sr)); i++) {
+        if (d[i] !== d[i]) nan = true;
+        sum += d[i] * d[i]; n++;
+      }
+    }
+    return { rms: n ? Math.sqrt(sum / n) : 0, nan: nan };
+  }
+
+  function scanAll(buf) {
+    var c, d, i, peak = 0, nan = false;
+    for (c = 0; c < buf.numberOfChannels; c++) {
+      d = buf.getChannelData(c);
+      for (i = 0; i < d.length; i++) {
+        if (d[i] !== d[i]) nan = true;
+        if (Math.abs(d[i]) > peak) peak = Math.abs(d[i]);
+      }
+    }
+    return { peak: peak, nan: nan };
+  }
+
+  async function mockLive() {
+    var P2 = await loadEngine(), P3, i;
+    window.P5Audio = P;                                   // the page keeps the first engine as its one global
+    /* Both copies build their graph and their first loop from the same pristine state, so their audio is identical
+       until the test does something different to one of them. */
+    var m2 = makeMock(11), un = unlockMock(P2, m2);
+    P2.playTrack('menu', { fade: 0.2 });
+    P3 = await loadEngine();
+    window.P5Audio = P;
+    var m3 = makeMock(3), un3 = unlockMock(P3, m3);
+    P3.playTrack('menu', { fade: 0.2 });
+    drive(m3, 2.0);                                       // reference: 2 s of menu, no duck, no sfx
+    var d3 = P3.debug();
+    var b3 = await hold(m3.octx.startRendering());
+
+    drive(m2, 1.0);
+    var dA = P2.debug(), trA = P2.currentTrack();
+    P2.duck(0.5, 0.6);
+    drive(m2, 0.5);
+    P2.sfx('tick');                                       // live one-shot, fired together with the crossfade
+    P2.playTrack('case1', { fade: 0.3 });                 // crossfade menu -> case1 while running
+    drive(m2, 1.0);
+    var dB = P2.debug(), trB = P2.currentTrack();
+
+    /* hidden tab: context suspends, nothing may be scheduled, a track requested now must wait for resume */
+    var hidden = true;
+    Object.defineProperty(document, 'hidden', { configurable: true, get: function () { return hidden; } });
+    document.dispatchEvent(new Event('visibilitychange'));
+    var sBefore = P2.debug().steps, stBefore = P2.debug().state;
+    P2.playTrack('case2', { fade: 0.2 });
+    for (i = 0; i < 80; i++) m2.tick();                   // 2 s worth of ticks, context clock frozen
+    var dS = P2.debug(), trS = P2.currentTrack();
+    hidden = false;
+    document.dispatchEvent(new Event('visibilitychange'));
+    drive(m2, 0.5);
+    var dR = P2.debug(), trR = P2.currentTrack();
+
+    /* throttled timer while the context keeps running: jump the clock 3 s, one tick must re-sync without a burst */
+    m2.clock.t += 3.0;
+    var sJ = P2.debug().steps, rJ = P2.debug().resyncs;
+    m2.tick();
+    var dJ = P2.debug();
+    drive(m2, 1.6);                                       // the skipped bar is silent, music returns on the next bar line
+    var dK = P2.debug();
+    P2.stopTrack({ fade: 0.2 });
+    drive(m2, 2.4);
+    var dE = P2.debug(), trE = P2.currentTrack();
+    P2.sfx('ding');                                       // live one-shot after the music has stopped
+    drive(m2, 0.5);
+    var dF = P2.debug();
+    delete document.hidden;
+
+    var b2 = await hold(m2.octx.startRendering());
+    var all = scanAll(b2), all3 = scanAll(b3);
+    var w = {
+      menu: winRms(b2, 0.3, 0.95).rms, ducked: winRms(b2, 1.1, 1.45).rms, case1: winRms(b2, 1.9, 2.45).rms,
+      case2: winRms(b2, 7.2, 7.55).rms, quiet: winRms(b2, 9.2, 9.8).rms, ding: winRms(b2, 10.02, 10.45).rms,
+      ref: winRms(b3, 0.3, 0.95).rms, refDucked: winRms(b3, 1.1, 1.45).rms
+    };
+    /* first sample where the ducked run and the reference run differ (they must agree until duck() is called) */
+    var sr = b2.sampleRate, firstDiff = -1;
+    for (i = 0; i < Math.min(b2.length, b3.length); i++) {
+      if (Math.abs(b2.getChannelData(0)[i] - b3.getChannelData(0)[i]) > 1e-4) { firstDiff = i; break; }
+    }
+    var same = w.menu / w.ref, duckRatio = w.ducked / w.refDucked;
+    res.mock = {
+      unlock: un, refUnlock: un3, trackA: trA, trackB: trB, trackSuspended: trS, trackResumed: trR, trackEnd: trE,
+      stepsAfterMenu: dA.steps, startsA: dA.starts, startsB: dB.starts, startsResumed: dR.starts,
+      stepsWhileSuspended: dS.steps - sBefore, stateWhileSuspended: stBefore, stateAfterResume: dR.state,
+      resyncsBeforeJump: dR.resyncs, resyncsAfterJump: dJ.resyncs, stepsInJumpTick: dJ.steps - sJ,
+      stepsAfterJump: dK.steps - dJ.steps, suspends: m2.clock.suspends, resumes: m2.clock.resumes,
+      errors: dF.errors + d3.errors, lastError: dF.lastError || d3.lastError,
+      peak: all.peak, nan: all.nan || all3.nan, firstDiffSeconds: firstDiff < 0 ? -1 : firstDiff / sr, rms: w,
+      sameTrackRatio: same, duckRatio: duckRatio
+    };
+    /* "?mockdiag" adds a 0.1 s profile of both renders and of their difference (debugging aid, not part of pass/fail) */
+    if (/mockdiag/.test(flagStr)) {
+      var prof = [], d2 = b2.getChannelData(0), e3 = b3.getChannelData(0);
+      for (var t0 = 0; t0 < 1.9; t0 += 0.1) {
+        var s2 = 0, s3 = 0, sd = 0, n2 = 0;
+        for (i = Math.floor(t0 * sr); i < Math.floor((t0 + 0.1) * sr) && i < e3.length; i++) {
+          s2 += d2[i] * d2[i]; s3 += e3[i] * e3[i]; sd += (d2[i] - e3[i]) * (d2[i] - e3[i]); n2++;
+        }
+        prof.push([t0.toFixed(1), +Math.sqrt(s2 / n2).toFixed(4), +Math.sqrt(s3 / n2).toFixed(4), +Math.sqrt(sd / n2).toFixed(4)]);
+      }
+      res.mock.profile = prof;
+    }
+    var good = un === true && un3 === true &&      trA === 'menu' && dA.steps > 0 && dA.starts === 1 &&
+      trB === 'case1' && dB.starts === 2 &&
+      stBefore === 'suspended' && dS.state === 'suspended' && dS.steps === sBefore && trS === 'case1' &&
+      dR.state === 'running' && trR === 'case2' && dR.starts === 3 && dR.resyncs === 0 && dR.steps > dS.steps &&
+      dJ.resyncs === rJ + 1 && dJ.steps - sJ <= 8 && dK.steps - dJ.steps <= 8 &&
+      trE === null && dE.starts === 3 && dF.errors === 0 && d3.errors === 0 &&
+      !all.nan && !all3.nan && all.peak < 0.95 && firstDiff > sr &&
+      w.menu > 0.02 && w.case1 > 0.02 && w.case2 > 0.02 && w.quiet < 0.0015 && w.ding > 0.01 &&
+      same > 0.95 && same < 1.05 && duckRatio > 0.3 && duckRatio < 0.5;
+    mark(good, 'live scheduler on mocked clock ' + JSON.stringify(res.mock));
+  }
+
+  function finish() { publish(true); }
+
+  setTimeout(function () {
+    main().then(finish, function (e) { mark(false, 'harness error: ' + msg(e)); finish(); });
+  }, 30);
+})();
+</script>
+</body>
+</html>
